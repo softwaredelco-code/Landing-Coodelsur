@@ -35,14 +35,17 @@ jobs:
           cache: npm
           cache-dependency-path: coodelsur-landing/package-lock.json
 
-      - name: Verify build secrets
+      - name: Verify secrets
         run: |
           missing=0
-          if [ -z "$DATABASE_URL" ]; then echo "::error::Falta secret DATABASE_URL en GitHub"; missing=1; fi
-          if [ -z "$DIRECT_URL" ]; then echo "::error::Falta secret DIRECT_URL en GitHub"; missing=1; fi
-          if [ -z "$NEXT_PUBLIC_SITE_URL" ]; then echo "::error::Falta secret NEXT_PUBLIC_SITE_URL en GitHub"; missing=1; fi
+          if [ -z "$DATABASE_URL" ]; then echo "::error::Falta secret DATABASE_URL"; missing=1; fi
+          if [ -z "$DIRECT_URL" ]; then echo "::error::Falta secret DIRECT_URL"; missing=1; fi
+          if [ -z "$NEXT_PUBLIC_SITE_URL" ]; then echo "::error::Falta secret NEXT_PUBLIC_SITE_URL"; missing=1; fi
+          if [ -z "${{ secrets.SSH_HOST }}" ]; then echo "::error::Falta secret SSH_HOST"; missing=1; fi
+          if [ -z "${{ secrets.SSH_USER }}" ]; then echo "::error::Falta secret SSH_USER"; missing=1; fi
+          if [ -z "${{ secrets.SSH_PRIVATE_KEY }}" ]; then echo "::error::Falta secret SSH_PRIVATE_KEY"; missing=1; fi
           if [ "$missing" -eq 1 ]; then exit 1; fi
-          echo "Secrets de build OK"
+          echo "Secrets OK"
 
       - name: Install dependencies
         run: npm ci
@@ -61,10 +64,9 @@ jobs:
       - name: Verify deploy package
         run: |
           ls -la cpanel-deploy/
-          test -f cpanel-deploy/cpanel-post-deploy.sh
           test -f cpanel-deploy/server.js
           test -d cpanel-deploy/node_modules
-          grep -q "startServer" cpanel-deploy/server.js
+          test -f cpanel-deploy/.prisma-bundle/.prisma/client/libquery_engine-rhel-openssl-1.1.x.so.node
 
       - name: Create deploy archive
         run: |
@@ -72,24 +74,54 @@ jobs:
           tar -czf cpanel-release/cpanel-deploy.tar.gz -C cpanel-deploy .
           ls -lh cpanel-release/cpanel-deploy.tar.gz
 
-      - name: Deploy via FTP
-        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
-        with:
-          server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASSWORD }}
-          protocol: ftps
-          port: 21
-          local-dir: coodelsur-landing/cpanel-release/
-          server-dir: /
-          exclude: |
-            **/.git*
-            **/.git*/**
-
-      - name: Post-deploy en cPanel (manual)
+      - name: Deploy and Restart via SSH
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
-          echo "Deploy FTP completado (archivo unico cpanel-deploy.tar.gz)."
-          echo "En cPanel -> Terminal ejecuta:"
-          echo "  bash ~/coodelsur-landing/cpanel-post-deploy.sh ~/coodelsur-landing 18"
-          echo "  (si el tar esta en despliegue, el script lo encuentra solo)"
-          echo "Luego Setup Node.js App -> RESTART"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          scp -i ~/.ssh/deploy_key -P "$SSH_PORT" -o StrictHostKeyChecking=no -o BatchMode=yes \
+            cpanel-release/cpanel-deploy.tar.gz \
+            "${SSH_USER}@${SSH_HOST}:~/cpanel-deploy.tar.gz"
+
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" -o StrictHostKeyChecking=no -o BatchMode=yes \
+            "${SSH_USER}@${SSH_HOST}" bash -s <<'REMOTE'
+          set -euo pipefail
+          APP_DIR="$HOME/coodelsur-landing"
+          TMP_DIR="$HOME/cpanel-deploy-staging"
+
+          rm -rf "$TMP_DIR"
+          mkdir -p "$TMP_DIR" "$APP_DIR"
+          tar -xzf "$HOME/cpanel-deploy.tar.gz" -C "$TMP_DIR"
+          rm -f "$HOME/cpanel-deploy.tar.gz"
+
+          if [ -d "$TMP_DIR/.prisma-bundle/.prisma" ]; then
+            mkdir -p "$TMP_DIR/node_modules/@prisma"
+            cp -a "$TMP_DIR/.prisma-bundle/.prisma" "$TMP_DIR/node_modules/"
+            if [ -d "$TMP_DIR/.prisma-bundle/@prisma/client" ]; then
+              cp -a "$TMP_DIR/.prisma-bundle/@prisma/client" "$TMP_DIR/node_modules/@prisma/"
+            fi
+          fi
+
+          rsync -a --delete \
+            --exclude='.env' \
+            --exclude='.env.bak' \
+            --exclude='app.js' \
+            --exclude='.htaccess' \
+            --exclude='data' \
+            --exclude='tmp' \
+            --exclude='stderr.log' \
+            "$TMP_DIR/" "$APP_DIR/"
+
+          rm -rf "$TMP_DIR"
+
+          mkdir -p "$APP_DIR/tmp"
+          pkill -u "$USER" node 2>/dev/null || true
+          touch "$APP_DIR/tmp/restart.txt"
+          echo "Despliegue y reinicio completados OK."
+          REMOTE
