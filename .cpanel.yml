@@ -1,5 +1,4 @@
 ---
-# Respaldo manual (Git pull en cPanel). El despliegue principal usa GitHub Actions.
 deployment:
   tasks:
-    - /bin/bash -lc 'cd coodelsur-landing && test -f cpanel-post-deploy.sh && bash cpanel-post-deploy.sh || echo "Usa GitHub Actions para build completo"'
+    - /bin/bash -lc 'set -e; export PATH=/opt/cpanel/ea-nodejs20/bin:$PATH; cd coodelsur-landing; cp /home/creditocoodelsur/coodelsur-landing/.env .env; npm ci; npx prisma generate; NODE_ENV=production npx next build; bash scripts/package-cpanel.sh; rsync -a --delete --exclude=".env" --exclude=".env.bak" --exclude="app.js" --exclude="tmp" --exclude=".htaccess" --exclude="data" cpanel-deploy/ /home/creditocoodelsur/coodelsur-landing/; mkdir -p /home/creditocoodelsur/coodelsur-landing/node_modules/@prisma; cp -a node_modules/.prisma /home/creditocoodelsur/coodelsur-landing/node_modules/; cp -a node_modules/@prisma/client /home/creditocoodelsur/coodelsur-landing/node_modules/@prisma/; rm -f .env; mkdir -p /home/creditocoodelsur/coodelsur-landing/tmp; pkill -u creditocoodelsur node || true; touch /home/creditocoodelsur/coodelsur-landing/tmp/restart.txt'
