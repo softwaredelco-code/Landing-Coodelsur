@@ -890,14 +890,23 @@ export default function AdminLeadsPage() {
                         onChange={() => toggleSelectOne(lead.id)}
                       />
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3 text-gray-500">
-                      {new Date(lead.fechaActualizacion ?? lead.fechaCreacion).toLocaleDateString("es-CO", {
+                    <td
+                      className="whitespace-nowrap px-4 py-3 text-gray-500"
+                      title={
+                        lead.fechaActualizacion && lead.fechaActualizacion !== lead.fechaCreacion
+                          ? `Última actualización: ${new Date(lead.fechaActualizacion).toLocaleString("es-CO", { timeZone: "America/Bogota" })}`
+                          : undefined
+                      }
+                    >
+                      {new Date(lead.fechaCreacion).toLocaleDateString("es-CO", {
+                        timeZone: "America/Bogota",
                         day: "2-digit",
                         month: "short",
                         year: "numeric",
                       })}
                       <span className="mt-0.5 block text-xs text-gray-400">
-                        {new Date(lead.fechaActualizacion ?? lead.fechaCreacion).toLocaleTimeString("es-CO", {
+                        {new Date(lead.fechaCreacion).toLocaleTimeString("es-CO", {
+                          timeZone: "America/Bogota",
                           hour: "2-digit",
                           minute: "2-digit",
                         })}

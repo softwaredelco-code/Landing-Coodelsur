@@ -160,7 +160,7 @@ export async function GET(request: Request) {
     const leads = await withDbRetry(() =>
       prisma.lead.findMany({
         where,
-        orderBy: [{ fechaActualizacion: "desc" }, { fechaCreacion: "desc" }],
+        orderBy: [{ fechaCreacion: "desc" }],
         take,
         skip,
         select: {
