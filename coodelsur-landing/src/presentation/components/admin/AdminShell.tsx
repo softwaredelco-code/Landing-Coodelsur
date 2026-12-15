@@ -65,6 +65,7 @@ export function AdminShell({
 
   const navItems = [
     { href: "/admin/leads", label: "Solicitudes", shortLabel: "Solicitudes" },
+    { href: "/admin/postbacks", label: "Postbacks Witme", shortLabel: "Postbacks" },
     { href: "/admin/parametros", label: "Tasas y parámetros", shortLabel: "Tasas" },
     ...(currentUser?.rol === "sistemas"
       ? [{ href: "/admin/usuarios", label: "Control de Usuarios", shortLabel: "Usuarios" }]

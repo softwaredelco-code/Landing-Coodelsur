@@ -312,13 +312,16 @@ export async function PATCH(request: Request) {
     });
     estadoCountsCache.clear();
 
-    if (leadEstado === "desembolsado" && previousLead?.estado !== "desembolsado") {
-      void triggerWitmePostbackForLead(leadId).catch((err) => {
+    let postbackResult = null;
+    if (leadEstado === "desembolsado") {
+      try {
+        postbackResult = await triggerWitmePostbackForLead(leadId);
+      } catch (err) {
         console.error(`[PATCH /api/admin/leads] Error en postback witme (${leadId}):`, err);
-      });
+      }
     }
 
-    return NextResponse.json({ success: true, lead, source: "database" });
+    return NextResponse.json({ success: true, lead, postback: postbackResult, source: "database" });
   } catch (error) {
     if (isDbConnectionError(error) || getLeadFromFile(leadId)) {
       const prevFileLead = getLeadFromFile(leadId);
@@ -348,13 +351,16 @@ export async function PATCH(request: Request) {
       }
       estadoCountsCache.clear();
 
-      if (leadEstado === "desembolsado" && prevFileLead?.estado !== "desembolsado") {
-        void triggerWitmePostbackForLead(leadId).catch((err) => {
+      let postbackResult = null;
+      if (leadEstado === "desembolsado") {
+        try {
+          postbackResult = await triggerWitmePostbackForLead(leadId);
+        } catch (err) {
           console.error(`[PATCH /api/admin/leads] Error en postback witme file (${leadId}):`, err);
-        });
+        }
       }
 
-      return NextResponse.json({ success: true, lead, source: "file" });
+      return NextResponse.json({ success: true, lead, postback: postbackResult, source: "file" });
     }
     throw error;
   }

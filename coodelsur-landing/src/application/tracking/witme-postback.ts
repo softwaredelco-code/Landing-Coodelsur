@@ -11,6 +11,8 @@
  * 6. Dos postbacks independientes: Nanocrédito vs Microcrédito (payouts distintos).
  */
 
+import https from "node:https";
+import http from "node:http";
 import { prisma } from "@/infrastructure/database/prisma";
 import { getLeadFromFile, listLeadsFromFile, updateLeadInFile } from "@/infrastructure/persistence/file-store";
 import { normalizeDocumentNumber } from "@/domain/identity/cedula";
@@ -220,6 +222,96 @@ export function buildPostbackUrl(
 }
 
 /**
+ * Cliente HTTP/HTTPS nativo con IPv4 estricto (`family: 4`) y sin keep-alive zombie.
+ * Evita los cuelgues de `undici` (`globalThis.fetch`) e IPv6 AAAA en Node.js 18 bajo Phusion Passenger (cPanel).
+ */
+function httpGetIpv4(
+  urlStr: string,
+  timeoutMs = 8000,
+  redirectsLeft = 3,
+): Promise<{ status: number; bodyText: string }> {
+  return new Promise((resolve, reject) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(urlStr);
+    } catch {
+      reject(new Error(`URL de postback inválida: ${urlStr}`));
+      return;
+    }
+
+    const isHttps = parsedUrl.protocol === "https:";
+    const transport = isHttps ? https : http;
+    let settled = false;
+
+    const finishResolve = (val: { status: number; bodyText: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(val);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      reject(err);
+    };
+
+    const req = transport.request(
+      {
+        protocol: parsedUrl.protocol,
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || (isHttps ? 443 : 80),
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: "GET",
+        family: 4,
+        agent: false,
+        headers: {
+          "User-Agent": "Coodelsur-Postback/2.0",
+          Accept: "application/json, text/plain, */*",
+          Connection: "close",
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const location = res.headers.location;
+
+        // Seguir redirecciones 3xx si aplica
+        if (
+          location &&
+          redirectsLeft > 0 &&
+          [301, 302, 303, 307, 308].includes(status)
+        ) {
+          res.resume();
+          const nextUrl = new URL(location, parsedUrl).toString();
+          httpGetIpv4(nextUrl, timeoutMs, redirectsLeft - 1)
+            .then(finishResolve)
+            .catch(finishReject);
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          finishResolve({
+            status,
+            bodyText: Buffer.concat(chunks).toString("utf-8").slice(0, 500),
+          });
+        });
+        res.on("error", (err) => finishReject(err));
+      },
+    );
+
+    const hardTimer = setTimeout(() => {
+      req.destroy(new Error(`Timeout de conexión (${Math.round(timeoutMs / 1000)}s)`));
+    }, timeoutMs);
+
+    req.on("error", (err) => finishReject(err));
+    req.end();
+  });
+}
+
+/**
  * Ejecuta la llamada GET al postback con la política de reintentos de Witme:
  * - 3 intentos en errores 500 o fallos de red/timeout.
  * - 1 solo intento en errores 4xx (400, etc.).
@@ -238,26 +330,16 @@ export async function executePostbackCall(
 
   while (attempt < maxAttempts) {
     attempt++;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000); // 10s timeout
 
     try {
       console.log(
         `[WitmePostback] Intento ${attempt}/${maxAttempts} (${product}, ${calculated?.tierLabel ?? "tier desconocido"} -> $${calculated?.payout ?? "—"} USD) -> ${targetUrl}`,
       );
 
-      const res = await fetch(targetUrl, {
-        method: "GET",
-        headers: {
-          "User-Agent": "Coodelsur-Postback/1.0",
-          Accept: "application/json, text/plain, */*",
-        },
-        signal: controller.signal,
-      });
-
+      const res = await httpGetIpv4(targetUrl, 8000);
       lastStatus = res.status;
 
-      if (res.ok) {
+      if (res.status >= 200 && res.status < 300) {
         console.log(
           `[WitmePostback] Éxito HTTP ${res.status} en intento ${attempt} para ${witmeId} (payout $${calculated?.payout ?? "—"} USD)`,
         );
@@ -287,19 +369,13 @@ export async function executePostbackCall(
       lastError = `HTTP ${res.status}: Error del servidor Witme (5xx)`;
       console.warn(`[WitmePostback] Falló intento ${attempt}: ${lastError}`);
     } catch (err) {
-      if (err instanceof Error && err.name === "AbortError") {
-        lastError = "Timeout de conexión (10s)";
-      } else {
-        lastError = err instanceof Error ? err.message : String(err);
-      }
+      lastError = err instanceof Error ? err.message : String(err);
       console.warn(`[WitmePostback] Error de red en intento ${attempt}: ${lastError}`);
-    } finally {
-      clearTimeout(timer);
     }
 
-    // Espera incremental entre reintentos para errores 500 (1.5s, 3s)
+    // Espera incremental entre reintentos para errores 500 (1s, 2s)
     if (attempt < maxAttempts) {
-      await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+      await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
     }
   }
 
@@ -317,6 +393,40 @@ export async function executePostbackCall(
     tierLabel: calculated?.tierLabel,
     triggeredAt: now,
   };
+}
+
+/**
+ * Busca si existe un witme_id en otro registro/borrador reciente de la misma cédula.
+ * Garantiza recuperación automática si el cliente creó un registro nuevo perdiendo cookies.
+ */
+export async function rescueWitmeIdByCedula(
+  cedula: string,
+  excludeLeadId?: string,
+): Promise<string | null> {
+  const normalizedCedula = normalizeDocumentNumber(cedula) || cedula.trim();
+  if (!normalizedCedula || normalizedCedula === "pendiente") return null;
+
+  try {
+    const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000);
+    const siblings = await prisma.lead.findMany({
+      where: {
+        cedula: normalizedCedula,
+        fechaCreacion: { gte: sixtyDaysAgo },
+        ...(excludeLeadId ? { id: { not: excludeLeadId } } : {}),
+      },
+      select: { datosFormulario: true },
+      orderBy: { fechaCreacion: "desc" },
+      take: 10,
+    });
+
+    for (const s of siblings) {
+      const found = extractWitmeId(s.datosFormulario);
+      if (found) return found;
+    }
+  } catch {
+    // silencioso
+  }
+  return null;
 }
 
 /**
@@ -374,11 +484,22 @@ export async function triggerWitmePostbackForLead(
   }
 
   const datos = (lead.datosFormulario || {}) as Record<string, unknown>;
-  const witmeId = extractWitmeId(datos);
+  let witmeId = extractWitmeId(datos);
+
+  // Rescate automático desde otro borrador/lead reciente de la misma cédula
+  if (!witmeId && (lead.origen === "witme" || (lead.utmSource || "").toLowerCase().includes("witme"))) {
+    const rescued = await rescueWitmeIdByCedula(lead.cedula, lead.id);
+    if (rescued) {
+      witmeId = rescued;
+      datos.witme_id = rescued;
+      datos.witmeLeadId = rescued;
+      console.log(`[WitmePostback] witme_id rescatado automáticamente por cédula (${lead.cedula}): ${rescued}`);
+    }
+  }
 
   if (!witmeId) {
     console.warn(`[WitmePostback] Lead ${leadId} (${lead.cedula}) no tiene witme_id, se omite postback.`);
-    if (lead.origen === "witme" || lead.utmSource === "witme") {
+    if (lead.origen === "witme" || (lead.utmSource || "").toLowerCase().includes("witme")) {
       const missingResult: PostbackResult = {
         success: false,
         status: "error",

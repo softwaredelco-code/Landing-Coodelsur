@@ -28,6 +28,7 @@ import {
   dedupeIncompleteDrafts,
   findIncompleteLeadIdForContact,
 } from "@/application/lead/save-draft-lead";
+import { extractWitmeId, rescueWitmeIdByCedula } from "@/application/tracking/witme-postback";
 import type { LeadPayload, UtmParams, GeoLocation } from "@/shared/types/credito";
 
 interface CreateLeadInput extends Omit<LeadPayload, "ip"> {
@@ -184,6 +185,24 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
           ...processedData,
         };
 
+        // Preservar siempre witme_id / witmeLeadId del borrador si el payload final llegó vacío o undefined
+        const preservedWitmeId =
+          extractWitmeId(processedData) ||
+          extractWitmeId(existingDatos) ||
+          (await rescueWitmeIdByCedula(input.cedula, promoteDraftId));
+        if (preservedWitmeId) {
+          mergedDatos.witme_id = preservedWitmeId;
+          mergedDatos.witmeLeadId = preservedWitmeId;
+        } else {
+          // Evitar claves explícitas con undefined que rompen JSONB
+          if (mergedDatos.witme_id === undefined) delete mergedDatos.witme_id;
+          if (mergedDatos.witmeLeadId === undefined) delete mergedDatos.witmeLeadId;
+        }
+
+        const effectiveOrigen = preservedWitmeId && (!finalOrigen || finalOrigen === "directo")
+          ? "witme"
+          : finalOrigen;
+
         // Si el borrador ya tenía los archivos completos y el payload final envió
         // una referencia liviana ("attached-in-draft") para evitar timeouts 503,
         // preservamos el archivo original del borrador.
@@ -209,7 +228,7 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
               email: input.email || null,
               ...summary,
               datosFormulario: mergedDatos as Prisma.InputJsonValue,
-              origen: finalOrigen,
+              origen: effectiveOrigen,
               estado: estadoFinal,
               aceptaTerminos,
               fechaAceptacionTerminos: fechaOk,
@@ -243,6 +262,19 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
         };
       }
 
+      // Antes de crear un lead nuevo sin borrador promovido, intentar rescatar witme_id por cédula
+      const rescuedNewWitmeId =
+        extractWitmeId(processedData) || (await rescueWitmeIdByCedula(input.cedula));
+      if (rescuedNewWitmeId) {
+        processedData.witme_id = rescuedNewWitmeId;
+        processedData.witmeLeadId = rescuedNewWitmeId;
+      }
+
+      const resolvedNewOrigen =
+        rescuedNewWitmeId && (!input.origen || input.origen === "directo")
+          ? "witme"
+          : input.origen || inferOrigen(utm);
+
       const lead = await withTimeout(
         prisma.lead.create({
           data: {
@@ -253,7 +285,7 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
             email: input.email || null,
             ...summary,
             datosFormulario: processedData as Prisma.InputJsonValue,
-            origen: input.origen || inferOrigen(utm),
+            origen: resolvedNewOrigen,
             estado: estadoFinal,
             aceptaTerminos,
             fechaAceptacionTerminos: fechaOk,
