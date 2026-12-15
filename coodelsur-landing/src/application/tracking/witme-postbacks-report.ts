@@ -1,6 +1,7 @@
 import { prisma } from "@/infrastructure/database/prisma";
 import { isDbConnectionError, listLeadsFromFile } from "@/infrastructure/persistence/file-store";
 import { parseMonthRange } from "@/application/lead/fetch-leads-for-export";
+import { isWitmeLeadRecord, resolveLeadDisbursementDate } from "@/domain/lead/disbursement-date";
 import {
   extractWitmeId,
   resolvePostbackProduct,
@@ -20,6 +21,7 @@ export interface PostbackReportRow {
   producto: "Nanocrédito" | "Microcrédito";
   origen: string;
   fechaCreacion: string;
+  fechaDesembolso: string;
   fechaActualizacion: string;
   witmeId: string | null;
   postbackStatus: PostbackReportStatus;
@@ -50,19 +52,6 @@ export interface PostbackReportResponse {
   kpis: PostbackReportKPIs;
   rows: PostbackReportRow[];
   availableMonths: string[];
-}
-
-function isWitmeLead(lead: {
-  origen: string;
-  utmSource: string | null;
-  datosFormulario: unknown;
-}): boolean {
-  if ((lead.origen || "").toLowerCase() === "witme") return true;
-  if ((lead.utmSource || "").toLowerCase().includes("witme")) return true;
-  const datos = (lead.datosFormulario || {}) as Record<string, unknown>;
-  if (extractWitmeId(datos)) return true;
-  if (datos.witmePostback) return true;
-  return false;
 }
 
 function toColombiaMonth(date: Date): string {
@@ -112,6 +101,7 @@ function classifyRow(lead: {
   }
 
   const parsedPayout = pb?.payout ? Number.parseFloat(String(pb.payout)) : Number.NaN;
+  const fechaDesembolso = resolveLeadDisbursementDate(lead);
 
   return {
     leadId: lead.id,
@@ -122,6 +112,7 @@ function classifyRow(lead: {
     producto: prod,
     origen: lead.origen,
     fechaCreacion: lead.fechaCreacion.toISOString(),
+    fechaDesembolso: fechaDesembolso.toISOString(),
     fechaActualizacion: lead.fechaActualizacion.toISOString(),
     witmeId,
     postbackStatus,
@@ -192,28 +183,20 @@ export async function getWitmePostbacksReport(filters: {
       }));
   }
 
-  const witmeLeads = rawLeads.filter(isWitmeLead);
+  const witmeLeads = rawLeads.filter(isWitmeLeadRecord);
 
   const monthsSet = new Set<string>();
   for (const l of witmeLeads) {
-    monthsSet.add(toColombiaMonth(l.fechaCreacion));
-    const pb = (l.datosFormulario as Record<string, unknown> | null)?.witmePostback as PostbackResult | undefined;
-    if (pb?.triggeredAt) {
-      monthsSet.add(toColombiaMonth(new Date(pb.triggeredAt)));
-    }
+    monthsSet.add(toColombiaMonth(resolveLeadDisbursementDate(l)));
   }
   const availableMonths = Array.from(monthsSet).sort().reverse();
 
-  // Filtrar por mes (hora Colombia)
+  // Filtrar estrictamente por mes de DESEMBOLSO (hora Colombia), igual que en /admin/leads
   const monthRange = parseMonthRange(mes);
   const inMonthLeads = monthRange
     ? witmeLeads.filter((l) => {
-        const createdInMonth = l.fechaCreacion >= monthRange.gte && l.fechaCreacion < monthRange.lt;
-        const pb = (l.datosFormulario as Record<string, unknown> | null)?.witmePostback as PostbackResult | undefined;
-        const triggeredDate = pb?.triggeredAt ? new Date(pb.triggeredAt) : null;
-        const triggeredInMonth =
-          triggeredDate && triggeredDate >= monthRange.gte && triggeredDate < monthRange.lt;
-        return createdInMonth || Boolean(triggeredInMonth);
+        const disbDate = resolveLeadDisbursementDate(l);
+        return disbDate >= monthRange.gte && disbDate < monthRange.lt;
       })
     : witmeLeads;
 
@@ -271,10 +254,10 @@ export async function getWitmePostbacksReport(filters: {
     );
   }
 
-  // Ordenar: enviados recientes arriba, luego pendientes/error/sin_id por fecha
+  // Ordenar por fecha de desembolso más reciente primero
   rows.sort((a, b) => {
-    const da = new Date(a.triggeredAt || a.fechaActualizacion).getTime();
-    const db = new Date(b.triggeredAt || b.fechaActualizacion).getTime();
+    const da = new Date(a.fechaDesembolso).getTime();
+    const db = new Date(b.fechaDesembolso).getTime();
     return db - da;
   });
 
@@ -372,6 +355,7 @@ export function buildPostbacksExcelBuffer(report: PostbackReportResponse): Uint8
     "Nombre Cliente",
     "Teléfono",
     "Producto",
+    "Fecha Desembolso (COT)",
     "Fecha Solicitud (COT)",
     "Fecha Envío Postback (COT)",
     "ID Witme (witme_id)",
@@ -391,6 +375,7 @@ export function buildPostbacksExcelBuffer(report: PostbackReportResponse): Uint8
       r.nombre,
       r.telefono,
       r.producto,
+      formatDateCOT(r.fechaDesembolso),
       formatDateCOT(r.fechaCreacion),
       formatDateCOT(r.triggeredAt),
       r.witmeId ?? "SIN ID",
@@ -410,6 +395,7 @@ export function buildPostbacksExcelBuffer(report: PostbackReportResponse): Uint8
     { wch: 30 },
     { wch: 15 },
     { wch: 16 },
+    { wch: 22 },
     { wch: 20 },
     { wch: 22 },
     { wch: 28 },

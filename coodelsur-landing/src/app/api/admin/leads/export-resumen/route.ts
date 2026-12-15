@@ -4,6 +4,8 @@ import {
   calcularDatosResumen,
 } from "@/application/lead/export-resumen-excel";
 import { parseMonthRange } from "@/application/lead/fetch-leads-for-export";
+import { getDisbursedLeadIdsInRange } from "@/application/lead/disbursed-leads-filter";
+import { isWitmeLeadRecord, resolveLeadDisbursementDate } from "@/domain/lead/disbursement-date";
 import { adminUnauthorizedResponse, isAdminRequest } from "@/infrastructure/auth/require-admin";
 import { prisma } from "@/infrastructure/database/prisma";
 import {
@@ -68,6 +70,16 @@ export async function GET(request: Request) {
       countsByEstado = Object.fromEntries(
         (groups ?? []).map((group) => [group.estado, group._count.id]),
       );
+
+      // Unificar conteo mensual de desembolsados por fecha de desembolso
+      if (fechaRange) {
+        const disbIds = await getDisbursedLeadIdsInRange({
+          range: fechaRange,
+          tipoCredito,
+          origen,
+        });
+        countsByEstado.desembolsado = disbIds.length;
+      }
     } catch (dbError) {
       if (!isDbConnectionError(dbError)) throw dbError;
 
@@ -77,11 +89,17 @@ export async function GET(request: Request) {
         fileLeads = fileLeads.filter((l) => l.tipoCredito === tipoCredito);
       }
       if (origen) {
-        fileLeads = fileLeads.filter((l) => l.origen === origen);
+        fileLeads =
+          origen.toLowerCase() === "witme"
+            ? fileLeads.filter((l) => isWitmeLeadRecord(l))
+            : fileLeads.filter((l) => l.origen === origen);
       }
       if (fechaRange) {
         fileLeads = fileLeads.filter((l) => {
-          const date = new Date(l.fechaCreacion);
+          const date =
+            l.estado === "desembolsado"
+              ? resolveLeadDisbursementDate(l)
+              : new Date(l.fechaCreacion);
           return date >= fechaRange.gte && date < fechaRange.lt;
         });
       }

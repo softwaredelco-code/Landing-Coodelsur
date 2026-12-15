@@ -208,7 +208,7 @@ export default function AdminPostbacksPage() {
   return (
     <AdminShell
       title="Registro e Informe de Postbacks Witme"
-      subtitle="El envío del postback es 100% automático al cambiar cualquier solicitud de Witme a estado Desembolsado."
+      subtitle="Envío 100% automático al desembolsar. El filtro mensual toma la fecha de desembolso (mismo conteo que en Solicitudes)."
       actions={
         <div className="flex flex-wrap items-center gap-2">
           {reintentables > 0 && (
@@ -419,6 +419,7 @@ export default function AdminPostbacksPage() {
                 <tr>
                   <th className="px-4 py-3">Cliente / Cédula</th>
                   <th className="px-4 py-3">Producto</th>
+                  <th className="px-4 py-3">Fecha Desembolso</th>
                   <th className="px-4 py-3">ID Witme</th>
                   <th className="px-4 py-3">Estado Postback</th>
                   <th className="px-4 py-3">Payout</th>
@@ -437,11 +438,14 @@ export default function AdminPostbacksPage() {
                         {row.nombre}
                       </Link>
                       <div className="text-xs text-gray-500">
-                        CC {row.cedula} · Creado {formatDate(row.fechaCreacion)}
+                        CC {row.cedula} · Solicitud {formatDate(row.fechaCreacion)}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-xs font-medium text-gray-700">
                       {row.producto}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-medium text-gray-800">
+                      {formatDate(row.fechaDesembolso)}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-gray-700">
                       {row.witmeId ? (

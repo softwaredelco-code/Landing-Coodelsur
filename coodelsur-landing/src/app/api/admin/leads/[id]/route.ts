@@ -254,6 +254,10 @@ export async function PATCH(
       updatedDatos.capacidadPago = calcCapacidad.capacidadPago;
     }
 
+    if (nuevoEstado === "desembolsado" && !updatedDatos.fechaDesembolso) {
+      updatedDatos.fechaDesembolso = new Date().toISOString();
+    }
+
     await prisma.lead.update({
       where: { id: leadId },
       data: {
@@ -328,6 +332,10 @@ export async function PATCH(
       });
       if (calcCapacidad.brutos > 0 || calcCapacidad.montoPlanPagos > 0) {
         updatedDatos.capacidadPago = calcCapacidad.capacidadPago;
+      }
+
+      if (nuevoEstado === "desembolsado" && !updatedDatos.fechaDesembolso) {
+        updatedDatos.fechaDesembolso = new Date().toISOString();
       }
 
       updateLeadInFile(leadId, {

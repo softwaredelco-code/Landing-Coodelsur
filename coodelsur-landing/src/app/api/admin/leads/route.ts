@@ -10,6 +10,8 @@ import {
 } from "@/infrastructure/persistence/file-store";
 import { mapLeadListRow } from "@/domain/lead/lead-summary";
 import { parseMonthRange } from "@/application/lead/fetch-leads-for-export";
+import { getDisbursedLeadIdsInRange } from "@/application/lead/disbursed-leads-filter";
+import { resolveLeadDisbursementDate, isWitmeLeadRecord } from "@/domain/lead/disbursement-date";
 import { triggerWitmePostbackForLead } from "@/application/tracking/witme-postback";
 
 const estadoCountsCache = new Map<
@@ -118,10 +120,28 @@ export async function GET(request: Request) {
         : {}),
     };
 
-    const where = {
-      ...whereWithoutEstado,
-      ...(estadoFilter ? { estado: estadoFilter } : {}),
-    };
+    const isDisbursedMonthQuery = Boolean(fechaCreacionRange && estado === "desembolsado");
+    const disbursedIdsInMonth = fechaCreacionRange
+      ? await withDbRetry(() =>
+          getDisbursedLeadIdsInRange({
+            range: fechaCreacionRange,
+            ids,
+            tipoCredito: tipo,
+            origen,
+            q,
+          }),
+        )
+      : null;
+
+    const where = isDisbursedMonthQuery
+      ? {
+          id: { in: disbursedIdsInMonth ?? [] },
+          estado: "desembolsado" as any,
+        }
+      : {
+          ...whereWithoutEstado,
+          ...(estadoFilter ? { estado: estadoFilter } : {}),
+        };
 
     const cacheKey = `${idsParam ?? ""}|${mes ?? ""}|${tipo ?? ""}|${origen ?? ""}|${q ?? ""}`;
     let estadoCounts: Record<string, number>;
@@ -144,6 +164,10 @@ export async function GET(request: Request) {
           const counts = Object.fromEntries(
             estadoGroups.map((row) => [row.estado, row._count.id]),
           );
+          // Unificar conteo mensual de desembolsados por fecha oficial de desembolso
+          if (disbursedIdsInMonth !== null) {
+            counts.desembolsado = disbursedIdsInMonth.length;
+          }
           if (estadoCountsCache.size > 30) {
             estadoCountsCache.clear();
           }
@@ -212,12 +236,11 @@ export async function GET(request: Request) {
     let leads = listLeadsFromFile();
     if (ids && ids.length) leads = leads.filter((l) => ids.includes(l.id));
     if (tipo) leads = leads.filter((l) => l.tipoCredito === tipo);
-    if (origen) leads = leads.filter((l) => l.origen === origen);
-    if (fechaCreacionRange) {
-      leads = leads.filter((l) => {
-        const d = new Date(l.fechaCreacion);
-        return d >= fechaCreacionRange.gte && d < fechaCreacionRange.lt;
-      });
+    if (origen) {
+      leads =
+        origen.toLowerCase() === "witme"
+          ? leads.filter((l) => isWitmeLeadRecord(l))
+          : leads.filter((l) => l.origen === origen);
     }
     if (q) {
       leads = leads.filter(
@@ -227,6 +250,16 @@ export async function GET(request: Request) {
           l.telefono.includes(q) ||
           (l.email ?? "").toLowerCase().includes(q),
       );
+    }
+
+    if (fechaCreacionRange) {
+      leads = leads.filter((l) => {
+        const refDate =
+          l.estado === "desembolsado"
+            ? resolveLeadDisbursementDate(l)
+            : new Date(l.fechaCreacion);
+        return refDate >= fechaCreacionRange.gte && refDate < fechaCreacionRange.lt;
+      });
     }
 
     const estadoCounts = leads.reduce<Record<string, number>>((acc, lead) => {
@@ -296,15 +329,21 @@ export async function PATCH(request: Request) {
         : {};
 
     const updatedDatos = { ...currentDatos };
+    let datosChanged = false;
     if (parsedMontoAprobado !== undefined) {
       updatedDatos.montoAprobado = parsedMontoAprobado;
       updatedDatos.fechaAprobacionMonto =
         parsedMontoAprobado !== null ? new Date().toISOString() : null;
+      datosChanged = true;
+    }
+    if (leadEstado === "desembolsado" && !updatedDatos.fechaDesembolso) {
+      updatedDatos.fechaDesembolso = new Date().toISOString();
+      datosChanged = true;
     }
 
     const updateData: Record<string, unknown> = {};
     if (leadEstado) updateData.estado = leadEstado as any;
-    if (parsedMontoAprobado !== undefined) updateData.datosFormulario = updatedDatos as any;
+    if (datosChanged) updateData.datosFormulario = updatedDatos as any;
 
     const lead = await prisma.lead.update({
       where: { id: leadId },
@@ -335,15 +374,21 @@ export async function PATCH(request: Request) {
           : {};
 
       const updatedDatos = { ...currentDatos };
+      let fileDatosChanged = false;
       if (parsedMontoAprobado !== undefined) {
         updatedDatos.montoAprobado = parsedMontoAprobado;
         updatedDatos.fechaAprobacionMonto =
           parsedMontoAprobado !== null ? new Date().toISOString() : null;
+        fileDatosChanged = true;
+      }
+      if (leadEstado === "desembolsado" && !updatedDatos.fechaDesembolso) {
+        updatedDatos.fechaDesembolso = new Date().toISOString();
+        fileDatosChanged = true;
       }
 
       const fileUpdate: Record<string, unknown> = {};
       if (leadEstado) fileUpdate.estado = leadEstado;
-      if (parsedMontoAprobado !== undefined) fileUpdate.datosFormulario = updatedDatos;
+      if (fileDatosChanged) fileUpdate.datosFormulario = updatedDatos;
 
       const lead = updateLeadInFile(leadId, fileUpdate);
       if (!lead) {
