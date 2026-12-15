@@ -756,7 +756,7 @@ export function DataCreditoCruceModal({
           }
 
           const reqController = new AbortController();
-          const reqTimeout = setTimeout(() => reqController.abort(), 40000);
+          const reqTimeout = setTimeout(() => reqController.abort(), 65000);
           let singleRes: Response;
           try {
             singleRes = await fetch("/api/admin/datacredito/cruce", {
@@ -802,7 +802,7 @@ export function DataCreditoCruceModal({
         } catch (fileErr) {
           const errMsg =
             fileErr instanceof Error && fileErr.name === "AbortError"
-              ? "Tiempo de espera agotado al consultar la IA (40s)"
+              ? "Tiempo de espera agotado al consultar la IA (65s)"
               : fileErr instanceof Error
                 ? fileErr.message
                 : "Error desconocido";
