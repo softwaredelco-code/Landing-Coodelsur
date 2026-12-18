@@ -7,7 +7,6 @@
  * @see docs/BACKEND_SETUP.md — variables `SUPABASE_*`
  */
 import type { FileCapture } from "@/shared/types/credito";
-import https from "node:https";
 
 interface UploadResult {
   url: string;
@@ -22,7 +21,6 @@ export interface SignedUploadTarget {
 
 /**
  * Solicita a Supabase Storage una URL firmada de subida directa (PUT desde navegador).
- * Usa `node:https` con IPv4 estricto para evitar cuelgues en Node 18 / cPanel.
  */
 export async function createSignedUploadUrl(
   field: string,
@@ -36,76 +34,30 @@ export async function createSignedUploadUrl(
   const objectPath = `leads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${field}-${safeName}`;
   const signEndpoint = `${config.url}/storage/v1/object/upload/sign/${config.bucket}/${objectPath}`;
 
-  const parsed = new URL(signEndpoint);
-  const payload = Buffer.from("{}", "utf-8");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
 
-  const { status, bodyText } = await new Promise<{ status: number; bodyText: string }>(
-    (resolve, reject) => {
-      let settled = false;
-      const doneResolve = (val: { status: number; bodyText: string }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(val);
-      };
-      const doneReject = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        reject(err);
-      };
+  let response: Response;
+  try {
+    response = await fetch(signEndpoint, {
+      method: "POST",
+      headers: supabaseStorageHeaders(config.key, {
+        "Content-Type": "application/json",
+      }),
+      body: "{}",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 
-      const req = https.request(
-        {
-          protocol: parsed.protocol,
-          hostname: parsed.hostname,
-          port: parsed.port || 443,
-          path: `${parsed.pathname}${parsed.search}`,
-          method: "POST",
-          family: 4,
-          agent: false,
-          headers: {
-            ...supabaseStorageHeaders(config.key, {
-              "Content-Type": "application/json",
-              "Content-Length": String(payload.byteLength),
-              Connection: "close",
-            }),
-          },
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer | string) => {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          });
-          res.on("end", () => {
-            doneResolve({
-              status: res.statusCode ?? 500,
-              bodyText: Buffer.concat(chunks).toString("utf-8"),
-            });
-          });
-          res.on("error", (err) => doneReject(err instanceof Error ? err : new Error(String(err))));
-        },
-      );
-
-      const timer = setTimeout(() => {
-        try {
-          req.destroy(new Error("Timeout solicitando URL firmada de subida"));
-        } catch {}
-        doneReject(new Error("Timeout solicitando URL firmada de subida"));
-      }, 10_000);
-
-      req.on("error", (err) => doneReject(err instanceof Error ? err : new Error(String(err))));
-      req.write(payload);
-      req.end();
-    },
-  );
-
-  if (status < 200 || status >= 300) {
-    console.error("[storage] createSignedUploadUrl failed", status, bodyText.slice(0, 200));
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    console.error("[storage] createSignedUploadUrl failed", response.status, detail.slice(0, 200));
     return null;
   }
 
-  const data = JSON.parse(bodyText) as { url?: string };
+  const data = (await response.json()) as { url?: string };
   if (!data.url) return null;
 
   const baseOrigin = config.url.replace(/\/$/, "");
