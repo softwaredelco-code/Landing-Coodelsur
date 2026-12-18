@@ -8,6 +8,8 @@ import {
   listLeadsFromFile,
 } from "@/infrastructure/persistence/file-store";
 import type { LeadExportRecord } from "@/application/lead/export-leads-excel";
+import { getDisbursedLeadIdsInRange } from "@/application/lead/disbursed-leads-filter";
+import { resolveLeadDisbursementDate } from "@/domain/lead/disbursement-date";
 import { prisma } from "@/infrastructure/database/prisma";
 
 export const MAX_LEADS_EXPORT = 5000;
@@ -212,7 +214,10 @@ function filterFileLeads(
     const range = parseMonthRange(options.mes);
     if (range) {
       filtered = filtered.filter((lead) => {
-        const d = new Date(lead.fechaCreacion);
+        const d =
+          options.estado === "desembolsado"
+            ? resolveLeadDisbursementDate(lead)
+            : new Date(lead.fechaCreacion);
         return d >= range.gte && d < range.lt;
       });
     }
@@ -237,7 +242,7 @@ function filterFileLeads(
 }
 
 async function fetchBatchWithRetry(
-  where: ReturnType<typeof buildWhere>,
+  where: Record<string, unknown>,
   skip: number,
   take: number,
 ): Promise<LeadExportRecord[]> {
@@ -266,7 +271,21 @@ export async function fetchLeadsForExport(
   options: FetchLeadsForExportOptions,
 ): Promise<LeadExportRecord[]> {
   try {
-    const where = buildWhere(options);
+    let where: Record<string, unknown> = buildWhere(options);
+    const fechaRange = parseMonthRange(options.mes);
+    if (options.estado === "desembolsado" && fechaRange) {
+      const disbIds = await getDisbursedLeadIdsInRange({
+        range: fechaRange,
+        ids: options.ids,
+        tipoCredito: options.tipoCredito,
+        origen: options.origen,
+        q: options.q,
+      });
+      where = {
+        id: { in: disbIds },
+        estado: "desembolsado",
+      };
+    }
     const startSkip = Math.max(0, options.skip ?? 0);
     const targetTotal = Math.min(
       MAX_LEADS_EXPORT,

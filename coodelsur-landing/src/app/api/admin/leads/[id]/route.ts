@@ -254,6 +254,10 @@ export async function PATCH(
       updatedDatos.capacidadPago = calcCapacidad.capacidadPago;
     }
 
+    if (nuevoEstado === "desembolsado" && !updatedDatos.fechaDesembolso) {
+      updatedDatos.fechaDesembolso = new Date().toISOString();
+    }
+
     await prisma.lead.update({
       where: { id: leadId },
       data: {
@@ -262,10 +266,12 @@ export async function PATCH(
       },
     });
 
-    if (nuevoEstado === "desembolsado" && existing.estado !== "desembolsado") {
-      void triggerWitmePostbackForLead(leadId).catch((err) => {
+    if (nuevoEstado === "desembolsado") {
+      try {
+        await triggerWitmePostbackForLead(leadId);
+      } catch (err) {
         console.error(`[PATCH /api/admin/leads/[id]] Error en postback witme (${leadId}):`, err);
-      });
+      }
     }
 
     const refreshedLead = await loadLeadForAdminDetail(leadId);
@@ -328,10 +334,22 @@ export async function PATCH(
         updatedDatos.capacidadPago = calcCapacidad.capacidadPago;
       }
 
+      if (nuevoEstado === "desembolsado" && !updatedDatos.fechaDesembolso) {
+        updatedDatos.fechaDesembolso = new Date().toISOString();
+      }
+
       updateLeadInFile(leadId, {
         datosFormulario: updatedDatos,
         ...(nuevoEstado ? { estado: nuevoEstado } : {}),
       });
+
+      if (nuevoEstado === "desembolsado") {
+        try {
+          await triggerWitmePostbackForLead(leadId);
+        } catch (err) {
+          console.error(`[PATCH /api/admin/leads/[id]] Error en postback witme file (${leadId}):`, err);
+        }
+      }
 
       const refreshedLead = await loadLeadForAdminDetail(leadId);
       return NextResponse.json({

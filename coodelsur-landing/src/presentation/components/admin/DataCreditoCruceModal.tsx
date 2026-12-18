@@ -17,6 +17,93 @@ function getTimestampedFilename(): string {
   return `cruce-datacredito-coodelsur-${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}.xlsx`;
 }
 
+const DIRECT_JSON_MAX_CHARS = 60000;
+const CHUNK_SIZE_CHARS = 45000;
+
+function createUploadId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID().replace(/-/g, "");
+  }
+  return `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Envía JSON a `/api/admin/datacredito/cruce`.
+ * Si supera 60 KB, lo fragmenta en peticiones de 45 KB (`chunk-put` + `chunk-exec`)
+ * para evitar bloqueos de Apache + Phusion Passenger / ModSecurity en POSTs > 128 KB.
+ */
+async function postCruceJson(
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<Response> {
+  const serialized = JSON.stringify(payload);
+
+  if (serialized.length <= DIRECT_JSON_MAX_CHARS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch("/api/admin/datacredito/cruce", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: serialized,
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const uploadId = createUploadId();
+  const totalChunks = Math.ceil(serialized.length / CHUNK_SIZE_CHARS);
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const data = serialized.slice(
+      chunkIndex * CHUNK_SIZE_CHARS,
+      (chunkIndex + 1) * CHUNK_SIZE_CHARS,
+    );
+    const chunkController = new AbortController();
+    const chunkTimer = setTimeout(() => chunkController.abort(), 15000);
+    let chunkRes: Response;
+    try {
+      chunkRes = await fetch("/api/admin/datacredito/cruce", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "chunk-put",
+          uploadId,
+          chunkIndex,
+          totalChunks,
+          data,
+        }),
+        signal: chunkController.signal,
+      });
+    } finally {
+      clearTimeout(chunkTimer);
+    }
+
+    if (!chunkRes.ok) {
+      return chunkRes;
+    }
+  }
+
+  const execController = new AbortController();
+  const execTimer = setTimeout(() => execController.abort(), timeoutMs);
+  try {
+    return await fetch("/api/admin/datacredito/cruce", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "chunk-exec",
+        uploadId,
+        totalChunks,
+      }),
+      signal: execController.signal,
+    });
+  } finally {
+    clearTimeout(execTimer);
+  }
+}
+
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -755,19 +842,7 @@ export function DataCreditoCruceModal({
             singlePayload.pdfBase64 = arrayBufferToBase64(await pdf.arrayBuffer());
           }
 
-          const reqController = new AbortController();
-          const reqTimeout = setTimeout(() => reqController.abort(), 40000);
-          let singleRes: Response;
-          try {
-            singleRes = await fetch("/api/admin/datacredito/cruce", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(singlePayload),
-              signal: reqController.signal,
-            });
-          } finally {
-            clearTimeout(reqTimeout);
-          }
+          const singleRes = await postCruceJson(singlePayload, 65000);
 
           if (!singleRes.ok) {
             const errText = await singleRes.text().catch(() => "");
@@ -802,7 +877,7 @@ export function DataCreditoCruceModal({
         } catch (fileErr) {
           const errMsg =
             fileErr instanceof Error && fileErr.name === "AbortError"
-              ? "Tiempo de espera agotado al consultar la IA (40s)"
+              ? "Tiempo de espera agotado al consultar la IA (65s)"
               : fileErr instanceof Error
                 ? fileErr.message
                 : "Error desconocido";
@@ -830,19 +905,7 @@ export function DataCreditoCruceModal({
         crucePayload.leadIds = selectedPersonIds;
       }
 
-      const finalController = new AbortController();
-      const finalTimeout = setTimeout(() => finalController.abort(), 40000);
-      let res: Response;
-      try {
-        res = await fetch("/api/admin/datacredito/cruce", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(crucePayload),
-          signal: finalController.signal,
-        });
-      } finally {
-        clearTimeout(finalTimeout);
-      }
+      const res = await postCruceJson(crucePayload, 40000);
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");

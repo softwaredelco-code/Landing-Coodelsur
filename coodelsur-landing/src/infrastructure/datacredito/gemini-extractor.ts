@@ -5,7 +5,9 @@
  */
 
 import { DataCreditoExtracted, parseMoneyValue } from "@/domain/datacredito/types";
+import dns from "node:dns";
 import https from "node:https";
+import net from "node:net";
 
 const DEFAULT_KEY_REV =
   "AUMohqzoKUwCYRJ57VlflxoczPmLbq18s7SRSm4CU13_dLd77053CrBvfUR4VY2SDnW4JDGVrnJFkblB3TMIbZnsPRoSI31l_aBc4mAMINCcILhREJ8ntWfvWurphArMmjDlUSOBfh77CZhpsEx3-GQvEOPW-jorp-ks";
@@ -18,19 +20,190 @@ function resolveOpenAiKey(explicitKey?: string): string {
   return DEFAULT_KEY_REV.split("").reverse().join("");
 }
 
+const ipv4DnsCache = new Map<string, { ip: string; expiresAt: number }>();
+
+function resolveIpv4ViaDoh(
+  dohIp: string,
+  dohPath: string,
+  timeoutMs = 4500,
+): Promise<{ ip: string; ttl: number }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+
+    const finishResolve = (val: { ip: string; ttl: number }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+
+    const req = https.request(
+      {
+        hostname: dohIp,
+        port: 443,
+        path: dohPath,
+        method: "GET",
+        family: 4,
+        agent: false,
+        headers: {
+          Accept: "application/dns-json",
+          Connection: "close",
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          try {
+            const status = res.statusCode ?? 500;
+            if (status < 200 || status >= 300) {
+              finishReject(new Error(`DoH ${dohIp} HTTP ${status}`));
+              return;
+            }
+            const raw = Buffer.concat(chunks).toString("utf-8");
+            const parsed = JSON.parse(raw) as {
+              Answer?: Array<{ type?: number; TTL?: number; data?: string }>;
+            };
+            const answers = Array.isArray(parsed.Answer) ? parsed.Answer : [];
+            const record = answers.find(
+              (a) => a.type === 1 && typeof a.data === "string" && net.isIPv4(a.data),
+            );
+            if (!record?.data) {
+              finishReject(new Error(`DoH ${dohIp} sin registro A válido`));
+              return;
+            }
+            const ttl =
+              typeof record.TTL === "number" && Number.isFinite(record.TTL) ? record.TTL : 120;
+            finishResolve({ ip: record.data, ttl });
+          } catch (err) {
+            finishReject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+        res.on("error", (err) => {
+          finishReject(err instanceof Error ? err : new Error(String(err)));
+        });
+      },
+    );
+
+    const timer = setTimeout(() => {
+      try {
+        req.destroy(new Error(`DoH ${dohIp} timeout`));
+      } catch {
+        // ignore
+      }
+      finishReject(new Error(`DoH ${dohIp} timeout`));
+    }, timeoutMs);
+
+    req.on("error", (err) => {
+      finishReject(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    req.end();
+  });
+}
+
+function resolveIpv4ViaSystemDns(
+  hostname: string,
+  timeoutMs = 2500,
+): Promise<{ ip: string; ttl: number }> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`DNS del sistema timeout (${timeoutMs}ms)`));
+    }, timeoutMs);
+
+    dns.lookup(hostname, { family: 4 }, (err, address) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err || !address || !net.isIPv4(address)) {
+        reject(err instanceof Error ? err : new Error("DNS del sistema sin IPv4"));
+        return;
+      }
+      resolve({ ip: address, ttl: 120 });
+    });
+  });
+}
+
 /**
- * Cliente HTTPS nativo sobre `node:https` con IPv4 estricto (`family: 4`), sin pool keep-alive
- * zombie y con timeout duro que destruye el socket inmediatamente.
- * Evita los bloqueos de `undici` v5 (`globalThis.fetch`) e IPv6 AAAA en Node.js 18 bajo Phusion Passenger.
+ * Resuelve el registro A (IPv4) compitiendo entre el DNS del sistema y DoH (Cloudflare 1.1.1.1 / Google 8.8.8.8)
+ * sobre HTTPS puerto 443. Evita cuelgues cuando `/etc/resolv.conf` en cPanel tiene un nameserver caído
+ * o el puerto 53 saliente está bloqueado en CageFS.
  */
-function postJsonHttps(
+async function resolveIpv4Resilient(hostname: string): Promise<string> {
+  if (net.isIPv4(hostname)) return hostname;
+
+  const cached = ipv4DnsCache.get(hostname);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.ip;
+  }
+
+  const encoded = encodeURIComponent(hostname);
+  const attempts: Array<Promise<{ ip: string; ttl: number }>> = [
+    resolveIpv4ViaSystemDns(hostname, 2500),
+    resolveIpv4ViaDoh("1.1.1.1", `/dns-query?name=${encoded}&type=A`, 4500),
+    resolveIpv4ViaDoh("8.8.8.8", `/resolve?name=${encoded}&type=A`, 4500),
+  ];
+
+  const winner = await new Promise<{ ip: string; ttl: number }>((resolve, reject) => {
+    let settled = false;
+    let failures = 0;
+    let lastError: Error = new Error(`No se pudo resolver DNS para ${hostname}`);
+
+    for (const attempt of attempts) {
+      attempt.then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
+        },
+        (err) => {
+          failures++;
+          if (err instanceof Error) lastError = err;
+          if (!settled && failures === attempts.length) {
+            settled = true;
+            reject(lastError);
+          }
+        },
+      );
+    }
+  });
+
+  const ttlSeconds = Math.min(Math.max(winner.ttl, 60), 180);
+  ipv4DnsCache.set(hostname, {
+    ip: winner.ip,
+    expiresAt: Date.now() + ttlSeconds * 1000,
+  });
+
+  return winner.ip;
+}
+
+/**
+ * Cliente HTTPS nativo sobre `node:https` con resolución IPv4 resiliente (Sistema + DoH 1.1.1.1/8.8.8.8),
+ * sin pool keep-alive zombie y con timeout duro que destruye el socket inmediatamente.
+ * Evita bloqueos de `undici` v5, IPv6 AAAA y `/etc/resolv.conf` lento/roto en cPanel/LiteSpeed.
+ */
+async function postJsonHttps(
   urlStr: string,
   headers: Record<string, string>,
   bodyObj: unknown,
   timeoutMs: number,
 ): Promise<{ status: number; bodyText: string }> {
+  const parsedUrl = new URL(urlStr);
+  const resolvedIp = await resolveIpv4Resilient(parsedUrl.hostname);
+
   return new Promise((resolve, reject) => {
-    const parsedUrl = new URL(urlStr);
     const payload = Buffer.from(JSON.stringify(bodyObj), "utf-8");
     let settled = false;
 
@@ -51,14 +224,16 @@ function postJsonHttps(
     const req = https.request(
       {
         protocol: parsedUrl.protocol,
-        hostname: parsedUrl.hostname,
+        hostname: resolvedIp,
+        servername: parsedUrl.hostname, // TLS SNI + validación de certificado contra el dominio real
         port: parsedUrl.port || 443,
         path: `${parsedUrl.pathname}${parsedUrl.search}`,
         method: "POST",
-        family: 4, // Forzar IPv4 en Node.js 18 para evitar cuelgues por IPv6 AAAA en cPanel
-        agent: false, // Conexión limpia sin reutilizar sockets colgados de Passenger
+        family: 4, // Forzar IPv4 para evitar cuelgues por IPv6 AAAA en cPanel
+        agent: false, // Conexión limpia sin reutilizar sockets colgados de Passenger/lsnode
         headers: {
           ...headers,
+          Host: parsedUrl.host, // Cabecera HTTP Host con el dominio real
           "Content-Type": "application/json",
           "Content-Length": String(payload.byteLength),
           Connection: "close",
@@ -80,6 +255,7 @@ function postJsonHttps(
     );
 
     const hardTimer = setTimeout(() => {
+      ipv4DnsCache.delete(parsedUrl.hostname);
       try {
         req.destroy(new Error(`Timeout tras ${Math.round(timeoutMs / 1000)}s consultando API de IA`));
       } catch {
@@ -97,6 +273,7 @@ function postJsonHttps(
     });
 
     req.on("error", (err) => {
+      ipv4DnsCache.delete(parsedUrl.hostname);
       finishReject(err instanceof Error ? err : new Error(String(err)));
     });
 
@@ -680,7 +857,7 @@ async function callOpenAI(
         { role: "user", content: contentItems },
       ],
     },
-    26000,
+    38000,
   );
 
   if (status < 200 || status >= 300) {
@@ -979,7 +1156,9 @@ export async function extractDataCreditoFromPreExtracted(
   },
 ): Promise<DataCreditoExtracted> {
   const cleanText = (options.text || "").trim();
+  const realText = stripInternalHints(cleanText);
   const openAiKey = resolveOpenAiKey(options.openaiApiKey);
+  let lastAiError: string | null = null;
 
   if (openAiKey) {
     try {
@@ -993,9 +1172,8 @@ export async function extractDataCreditoFromPreExtracted(
         options.imagesBase64,
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[extractDataCreditoFromPreExtracted] OpenAI fallo para ${filename}:`, msg);
-      return regexFallbackParser(cleanText, filename);
+      lastAiError = err instanceof Error ? err.message : String(err);
+      console.warn(`[extractDataCreditoFromPreExtracted] OpenAI fallo para ${filename}:`, lastAiError);
     }
   }
 
@@ -1006,16 +1184,23 @@ export async function extractDataCreditoFromPreExtracted(
 
   if (
     geminiKey &&
-    (cleanText.length >= 50 || (options.imagesBase64 && options.imagesBase64.length > 0))
+    (realText.length >= 50 || (options.imagesBase64 && options.imagesBase64.length > 0))
   ) {
     try {
-      return await callGemini(cleanText, new Uint8Array(0), geminiKey, options.imagesBase64);
+      return await callGemini(cleanText, new Uint8Array(0), geminiKey, options.imagesBase64, filename);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`[extractDataCreditoFromPreExtracted] Gemini fallo para ${filename}:`, msg);
-      return regexFallbackParser(cleanText, filename);
+      lastAiError = err instanceof Error ? err.message : String(err);
+      console.warn(`[extractDataCreditoFromPreExtracted] Gemini fallo para ${filename}:`, lastAiError);
     }
   }
 
-  return regexFallbackParser(cleanText, filename);
+  if (realText.length >= 50) {
+    return regexFallbackParser(cleanText, filename);
+  }
+
+  throw new Error(
+    lastAiError
+      ? `No se pudo analizar el PDF escaneado con la IA (${lastAiError})`
+      : `No hay clave de IA configurada para analizar el PDF escaneado "${filename}".`,
+  );
 }

@@ -18,7 +18,53 @@ import {
   extractDataCreditoFromPreExtracted,
 } from "@/infrastructure/datacredito/gemini-extractor";
 import { File as NodeFile } from "node:buffer";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { NextResponse } from "next/server";
+
+const CHUNK_ROOT_DIR = path.join(os.tmpdir(), "coodelsur-dc-chunks");
+const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const MAX_CHUNKS = 500;
+const MAX_CHUNK_CHARS = 75000;
+
+interface CruceJsonBody {
+  mode?: string;
+  uploadId?: string;
+  chunkIndex?: number;
+  totalChunks?: number;
+  data?: string;
+  filename?: string;
+  pdfText?: string;
+  pdfImages?: string[];
+  pdfBase64?: string;
+  apiKey?: string;
+  pdfPassword?: string;
+  extractedPdfs?: Array<{ extracted: DataCreditoExtracted; filename: string }>;
+  excelBase64?: string;
+  leadIds?: string | string[];
+}
+
+async function cleanupStaleChunkDirs(): Promise<void> {
+  try {
+    const entries = await fs.readdir(CHUNK_ROOT_DIR, { withFileTypes: true });
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = path.join(CHUNK_ROOT_DIR, entry.name);
+      try {
+        const stat = await fs.stat(fullPath);
+        if (stat.mtimeMs < cutoff) {
+          await fs.rm(fullPath, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore per-entry cleanup errors
+      }
+    }
+  } catch {
+    // ignore if directory does not exist yet
+  }
+}
 
 // Polyfill seguro de File en Node.js 18
 if (typeof globalThis.File === "undefined" && typeof NodeFile !== "undefined") {
@@ -130,18 +176,75 @@ export async function POST(request: Request) {
 
     // ─── VÍA PRINCIPAL: JSON PURO (Evita bug de request.formData() / Undici v5 en Node.js 18 cPanel) ───
     if (contentType.includes("application/json")) {
-      const body = (await request.json()) as {
-        mode?: string;
-        filename?: string;
-        pdfText?: string;
-        pdfImages?: string[];
-        pdfBase64?: string;
-        apiKey?: string;
-        pdfPassword?: string;
-        extractedPdfs?: Array<{ extracted: DataCreditoExtracted; filename: string }>;
-        excelBase64?: string;
-        leadIds?: string | string[];
-      };
+      let body = (await request.json()) as CruceJsonBody;
+
+      // Recepción por fragmentos (≤ 45 KB por petición) para sortear el bloqueo de Apache + Phusion Passenger
+      // / ModSecurity en cuerpos POST JSON superiores a ~128 KB.
+      if (body.mode === "chunk-put") {
+        const uploadId = typeof body.uploadId === "string" ? body.uploadId.trim() : "";
+        const chunkIndex = typeof body.chunkIndex === "number" ? body.chunkIndex : -1;
+        const totalChunks = typeof body.totalChunks === "number" ? body.totalChunks : 0;
+        const data = typeof body.data === "string" ? body.data : null;
+
+        if (
+          !UPLOAD_ID_RE.test(uploadId) ||
+          !Number.isInteger(chunkIndex) ||
+          !Number.isInteger(totalChunks) ||
+          totalChunks < 1 ||
+          totalChunks > MAX_CHUNKS ||
+          chunkIndex < 0 ||
+          chunkIndex >= totalChunks ||
+          data === null ||
+          data.length > MAX_CHUNK_CHARS
+        ) {
+          return NextResponse.json({ error: "Fragmento de carga inválido." }, { status: 400 });
+        }
+
+        if (chunkIndex === 0) {
+          void cleanupStaleChunkDirs();
+        }
+
+        const uploadDir = path.join(CHUNK_ROOT_DIR, uploadId);
+        await fs.mkdir(uploadDir, { recursive: true });
+        const partPath = path.join(uploadDir, `${String(chunkIndex).padStart(5, "0")}.part`);
+        await fs.writeFile(partPath, data, "utf-8");
+
+        return NextResponse.json({ ok: true, chunkIndex });
+      }
+
+      if (body.mode === "chunk-exec") {
+        const uploadId = typeof body.uploadId === "string" ? body.uploadId.trim() : "";
+        const totalChunks = typeof body.totalChunks === "number" ? body.totalChunks : 0;
+
+        if (
+          !UPLOAD_ID_RE.test(uploadId) ||
+          !Number.isInteger(totalChunks) ||
+          totalChunks < 1 ||
+          totalChunks > MAX_CHUNKS
+        ) {
+          return NextResponse.json(
+            { error: "Identificador de carga fragmentada inválido." },
+            { status: 400 },
+          );
+        }
+
+        const uploadDir = path.join(CHUNK_ROOT_DIR, uploadId);
+        try {
+          const parts: string[] = [];
+          for (let i = 0; i < totalChunks; i++) {
+            const partPath = path.join(uploadDir, `${String(i).padStart(5, "0")}.part`);
+            parts.push(await fs.readFile(partPath, "utf-8"));
+          }
+          body = JSON.parse(parts.join("")) as CruceJsonBody;
+        } catch {
+          return NextResponse.json(
+            { error: "No se pudieron ensamblar los fragmentos del archivo en el servidor." },
+            { status: 400 },
+          );
+        } finally {
+          await fs.rm(uploadDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
 
       const apiKey = body.apiKey?.trim() || undefined;
       const pdfPassword = body.pdfPassword?.trim() || undefined;
