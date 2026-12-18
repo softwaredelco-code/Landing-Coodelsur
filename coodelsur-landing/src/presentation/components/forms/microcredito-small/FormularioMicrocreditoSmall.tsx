@@ -14,6 +14,10 @@ import { SeccionReferenciaFamiliar } from "@/presentation/components/forms/micro
 import { SeccionVerificacion } from "@/presentation/components/forms/microcredito-small/sections/SeccionVerificacion";
 import type { CreditoFormProps } from "@/presentation/components/forms/types";
 import { Button } from "@/presentation/components/ui/Button";
+import {
+  fetchWithTimeout,
+  uploadAttachmentsDirectly,
+} from "@/infrastructure/media/direct-upload";
 import { ParametrosAmortizacionProvider } from "@/presentation/contexts/ParametrosAmortizacionContext";
 import { useNanocreditoDraft } from "@/presentation/hooks/useNanocreditoDraft";
 import {
@@ -387,9 +391,8 @@ function FormularioMicrocreditoSmallInner({ config, initialMonto }: CreditoFormP
 
       const utm = deserializeUtm(getUtmFromCookie() ?? undefined) ?? undefined;
 
-      // El video real siempre viaja en el envío final: el borrador del servidor solo
-      // conserva metadatos, por lo que nunca se debe sustituir por una referencia liviana.
-      const cleanData: any = { ...synchedData };
+      // Subir fotos, video y firma directamente a Storage desde el navegador (evita cuelgues en celular y cPanel)
+      const cleanData: any = await uploadAttachmentsDirectly({ ...synchedData });
       const storedWitmeId = getWitmeId() ?? undefined;
 
       const payload = {
@@ -403,22 +406,31 @@ function FormularioMicrocreditoSmallInner({ config, initialMonto }: CreditoFormP
           : undefined,
       };
 
-      const sendWithRetry = async (retriesLeft = 2): Promise<Response> => {
+      const sendWithRetry = async (retriesLeft = 1): Promise<Response> => {
         try {
-          const res = await fetch("/api/leads", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(60_000),
-          });
+          const res = await fetchWithTimeout(
+            "/api/leads",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            },
+            35_000,
+          );
 
-          // Si el servidor retornó 503/504 (proceso despertando o reinicio de worker), reintentar automáticamente
-          if ((res.status === 503 || res.status === 504) && retriesLeft > 0) {
+          // Reintentar solo 1 vez ante 502/503/504 transitorios (worker despertando)
+          if ((res.status === 502 || res.status === 503 || res.status === 504) && retriesLeft > 0) {
             await new Promise((resolve) => setTimeout(resolve, 1500));
             return sendWithRetry(retriesLeft - 1);
           }
           return res;
         } catch (fetchErr) {
+          const isTimeout =
+            fetchErr instanceof DOMException &&
+            (fetchErr.name === "AbortError" || fetchErr.name === "TimeoutError");
+          if (isTimeout) {
+            throw new DOMException("Timeout enviando solicitud", "TimeoutError");
+          }
           if (retriesLeft > 0) {
             await new Promise((resolve) => setTimeout(resolve, 1500));
             return sendWithRetry(retriesLeft - 1);
@@ -427,7 +439,7 @@ function FormularioMicrocreditoSmallInner({ config, initialMonto }: CreditoFormP
         }
       };
 
-      const response = await sendWithRetry(2);
+      const response = await sendWithRetry(1);
 
       let result: {
         success?: boolean;

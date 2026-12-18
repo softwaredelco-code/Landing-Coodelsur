@@ -7,10 +7,119 @@
  * @see docs/BACKEND_SETUP.md — variables `SUPABASE_*`
  */
 import type { FileCapture } from "@/shared/types/credito";
+import https from "node:https";
 
 interface UploadResult {
   url: string;
   path: string;
+}
+
+export interface SignedUploadTarget {
+  signedUrl: string;
+  publicUrl: string;
+  path: string;
+}
+
+/**
+ * Solicita a Supabase Storage una URL firmada de subida directa (PUT desde navegador).
+ * Usa `node:https` con IPv4 estricto para evitar cuelgues en Node 18 / cPanel.
+ */
+export async function createSignedUploadUrl(
+  field: string,
+  fileName: string,
+): Promise<SignedUploadTarget | null> {
+  if (shouldSkipRemoteUpload()) return null;
+  const config = getSupabaseConfig();
+  if (!config) return null;
+
+  const safeName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_") || `${field}.bin`;
+  const objectPath = `leads/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${field}-${safeName}`;
+  const signEndpoint = `${config.url}/storage/v1/object/upload/sign/${config.bucket}/${objectPath}`;
+
+  const parsed = new URL(signEndpoint);
+  const payload = Buffer.from("{}", "utf-8");
+
+  const { status, bodyText } = await new Promise<{ status: number; bodyText: string }>(
+    (resolve, reject) => {
+      let settled = false;
+      const doneResolve = (val: { status: number; bodyText: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const doneReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      const req = https.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port || 443,
+          path: `${parsed.pathname}${parsed.search}`,
+          method: "POST",
+          family: 4,
+          agent: false,
+          headers: {
+            ...supabaseStorageHeaders(config.key, {
+              "Content-Type": "application/json",
+              "Content-Length": String(payload.byteLength),
+              Connection: "close",
+            }),
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer | string) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.on("end", () => {
+            doneResolve({
+              status: res.statusCode ?? 500,
+              bodyText: Buffer.concat(chunks).toString("utf-8"),
+            });
+          });
+          res.on("error", (err) => doneReject(err instanceof Error ? err : new Error(String(err))));
+        },
+      );
+
+      const timer = setTimeout(() => {
+        try {
+          req.destroy(new Error("Timeout solicitando URL firmada de subida"));
+        } catch {}
+        doneReject(new Error("Timeout solicitando URL firmada de subida"));
+      }, 10_000);
+
+      req.on("error", (err) => doneReject(err instanceof Error ? err : new Error(String(err))));
+      req.write(payload);
+      req.end();
+    },
+  );
+
+  if (status < 200 || status >= 300) {
+    console.error("[storage] createSignedUploadUrl failed", status, bodyText.slice(0, 200));
+    return null;
+  }
+
+  const data = JSON.parse(bodyText) as { url?: string };
+  if (!data.url) return null;
+
+  const baseOrigin = config.url.replace(/\/$/, "");
+  let signedUrl: string;
+  if (data.url.startsWith("http")) {
+    signedUrl = data.url;
+  } else if (data.url.startsWith("/storage/v1")) {
+    signedUrl = `${baseOrigin}${data.url}`;
+  } else {
+    signedUrl = `${baseOrigin}/storage/v1${data.url.startsWith("/") ? "" : "/"}${data.url}`;
+  }
+
+  const publicUrl = `${baseOrigin}/storage/v1/object/public/${config.bucket}/${objectPath}`;
+  return { signedUrl, publicUrl, path: objectPath };
 }
 
 /** Límites en bytes */
@@ -213,20 +322,34 @@ function isFileCapture(value: unknown): value is FileCapture {
   );
 }
 
+function extractStoragePathFromPublicUrl(url: string): string | undefined {
+  const config = getSupabaseConfig();
+  const bucket = config?.bucket ?? "lead-attachments";
+  const marker = `/storage/v1/object/public/${bucket}/`;
+  const idx = url.indexOf(marker);
+  if (idx === -1) return undefined;
+  return decodeURIComponent(url.slice(idx + marker.length));
+}
+
 async function persistAttachment(
   field: string,
   dataUrl: string,
   fileName: string,
   mimeType: string,
   size: number,
+  existingPath?: string,
 ): Promise<Record<string, unknown>> {
   if (!dataUrl.startsWith("data:")) {
+    const isHttp = dataUrl.startsWith("http");
+    const resolvedPath =
+      existingPath || (isHttp ? extractStoragePathFromPublicUrl(dataUrl) : undefined);
     return {
       fileName,
       mimeType,
       size,
-      url: dataUrl.startsWith("http") ? dataUrl : undefined,
-      uploaded: dataUrl.startsWith("http"),
+      url: isHttp ? dataUrl : undefined,
+      ...(resolvedPath ? { path: resolvedPath } : {}),
+      uploaded: isHttp,
     };
   }
 
@@ -284,13 +407,32 @@ export async function processFileFields(
       const value = processed[field];
 
       if (isFileCapture(value)) {
+        const extra = value as FileCapture & { url?: string; path?: string };
+        const sourceUrl =
+          typeof extra.url === "string" && extra.url.startsWith("http")
+            ? extra.url
+            : value.preview;
         processed[field] = await persistAttachment(
           field,
-          value.preview,
+          sourceUrl,
           value.fileName || field,
           value.mimeType || "application/octet-stream",
           value.size || estimateBase64Bytes(value.preview),
+          typeof extra.path === "string" ? extra.path : undefined,
         );
+        return;
+      }
+
+      if (typeof value === "string" && value.startsWith("http")) {
+        const resolvedPath = extractStoragePathFromPublicUrl(value);
+        processed[field] = {
+          fileName: `${field}.png`,
+          mimeType: "image/png",
+          size: 0,
+          url: value,
+          ...(resolvedPath ? { path: resolvedPath } : {}),
+          uploaded: true,
+        };
         return;
       }
 

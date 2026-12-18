@@ -14,6 +14,10 @@ import { SeccionReferenciaFamiliar } from "@/presentation/components/forms/micro
 import { SeccionVerificacion } from "@/presentation/components/forms/microcredito-urbano/sections/SeccionVerificacion";
 import type { CreditoFormProps } from "@/presentation/components/forms/types";
 import { Button } from "@/presentation/components/ui/Button";
+import {
+  fetchWithTimeout,
+  uploadAttachmentsDirectly,
+} from "@/infrastructure/media/direct-upload";
 import { ParametrosAmortizacionProvider } from "@/presentation/contexts/ParametrosAmortizacionContext";
 import { useMicrocreditoUrbanoDraft } from "@/presentation/hooks/useMicrocreditoUrbanoDraft";
 import {
@@ -272,9 +276,8 @@ function FormularioMicrocreditoUrbanoInner({ config, initialMonto }: CreditoForm
 
       const utm = deserializeUtm(getUtmFromCookie() ?? undefined) ?? undefined;
 
-      // El video real siempre viaja en el envío final: el borrador del servidor solo
-      // conserva metadatos, por lo que nunca se debe sustituir por una referencia liviana.
-      const cleanData: any = { ...data };
+      // Subir fotos, video y firma directamente a Storage desde el navegador (evita cuelgues en celular y cPanel)
+      const cleanData: any = await uploadAttachmentsDirectly({ ...data });
       const storedWitmeId = getWitmeId() ?? undefined;
 
       const payload = {
@@ -289,14 +292,18 @@ function FormularioMicrocreditoUrbanoInner({ config, initialMonto }: CreditoForm
       };
 
       let response: Response | null = null;
-      let retriesLeft = 2;
+      let retriesLeft = 1;
       while (retriesLeft >= 0) {
         try {
-          response = await fetch("/api/leads", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
+          response = await fetchWithTimeout(
+            "/api/leads",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            },
+            35_000,
+          );
           if (response.status === 502 || response.status === 503 || response.status === 504) {
             if (retriesLeft > 0) {
               retriesLeft--;
@@ -306,6 +313,14 @@ function FormularioMicrocreditoUrbanoInner({ config, initialMonto }: CreditoForm
           }
           break;
         } catch (fetchErr) {
+          const isTimeout =
+            fetchErr instanceof DOMException &&
+            (fetchErr.name === "AbortError" || fetchErr.name === "TimeoutError");
+          if (isTimeout) {
+            throw new Error(
+              "El servidor tardó demasiado en responder. Tus datos siguen guardados; intenta presionar 'Enviar solicitud' nuevamente.",
+            );
+          }
           if (retriesLeft > 0) {
             retriesLeft--;
             await new Promise((r) => setTimeout(r, 1500));

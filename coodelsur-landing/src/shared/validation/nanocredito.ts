@@ -64,12 +64,20 @@ function requiredFile(message: string) {
         mimeType: z.string().default("application/octet-stream"),
         size: z.number().default(0),
         preview: z.string().default(""),
+        url: z.string().optional(),
+        path: z.string().optional(),
+        uploaded: z.boolean().optional(),
       },
       { required_error: message, invalid_type_error: message },
     )
-    .refine((file) => typeof file?.preview === "string" && file.preview.trim().length > 0, {
-      message,
-    });
+    .refine(
+      (file) =>
+        (typeof file?.preview === "string" && file.preview.trim().length > 0) ||
+        (typeof file?.url === "string" && file.url.trim().length > 0),
+      {
+        message,
+      },
+    );
 }
 
 const geoCoordsSchema: z.ZodType<GeoCoords> = z.object({

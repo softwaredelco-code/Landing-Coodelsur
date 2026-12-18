@@ -18,6 +18,10 @@ import { SeccionAutorizaciones } from "@/presentation/components/forms/libranza/
 import type { CreditoFormProps } from "@/presentation/components/forms/types";
 import { Button } from "@/presentation/components/ui/Button";
 import {
+  fetchWithTimeout,
+  uploadAttachmentsDirectly,
+} from "@/infrastructure/media/direct-upload";
+import {
   LIBRANZA_STEPS,
   collectStepCrossFieldErrors,
   libranzaDefaultValues,
@@ -248,9 +252,8 @@ export function FormularioLibranza({ config, initialMonto }: CreditoFormProps) {
           ? sessionStorage.getItem("coodelsur_server_draft_id")
           : null;
 
-      // El video real siempre viaja en el envío final: el borrador del servidor solo
-      // conserva metadatos, por lo que nunca se debe sustituir por una referencia liviana.
-      const cleanData: any = { ...data };
+      // Subir fotos, video y firma directamente a Storage desde el navegador (evita cuelgues en celular y cPanel)
+      const cleanData: any = await uploadAttachmentsDirectly({ ...data });
       const storedWitmeId = getWitmeId() ?? undefined;
 
       const payload = {
@@ -264,12 +267,15 @@ export function FormularioLibranza({ config, initialMonto }: CreditoFormProps) {
           : undefined,
       };
 
-      const response = await fetch("/api/leads", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(90_000),
-      });
+      const response = await fetchWithTimeout(
+        "/api/leads",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+        35_000,
+      );
 
       let result: {
         success?: boolean;
@@ -371,7 +377,7 @@ export function FormularioLibranza({ config, initialMonto }: CreditoFormProps) {
     } catch (error) {
       console.error("[FormularioLibranza] submit", error);
       const message =
-        error instanceof DOMException && error.name === "TimeoutError"
+        error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")
           ? "El servidor tardó demasiado en responder. Intenta de nuevo; si persiste, usa «Subir imagen» en lugar de la cámara."
           : error instanceof Error
             ? error.message
