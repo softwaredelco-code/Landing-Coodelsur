@@ -25,6 +25,7 @@ import {
   updateLeadInFile,
 } from "@/infrastructure/persistence/file-store";
 import { inferOrigen } from "@/presentation/tracking/utm";
+import { extractWitmeId } from "@/application/tracking/witme-postback";
 import { prisma } from "@/infrastructure/database/prisma";
 import type { UtmParams } from "@/shared/types/credito";
 
@@ -451,12 +452,37 @@ export async function saveDraftLead(input: SaveDraftLeadInput): Promise<SaveDraf
 
       let finalOrigen = leadData.origen;
       let mergedDatos = datosFormulario as Record<string, unknown>;
+      let existingUtm: {
+        utmSource: string | null;
+        utmCampaign: string | null;
+        utmMedium: string | null;
+        utmTerm: string | null;
+        utmContent: string | null;
+      } | null = null;
+      let existingWitmeId: string | null = null;
 
       if (existingDraftId) {
         const currentData = await prisma.lead.findUnique({
           where: { id: existingDraftId },
-          select: { origen: true, datosFormulario: true },
+          select: {
+            origen: true,
+            datosFormulario: true,
+            utmSource: true,
+            utmCampaign: true,
+            utmMedium: true,
+            utmTerm: true,
+            utmContent: true,
+          },
         });
+        if (currentData) {
+          existingUtm = {
+            utmSource: currentData.utmSource,
+            utmCampaign: currentData.utmCampaign,
+            utmMedium: currentData.utmMedium,
+            utmTerm: currentData.utmTerm,
+            utmContent: currentData.utmContent,
+          };
+        }
         if (currentData?.origen === "witme") {
           finalOrigen = "witme";
         }
@@ -465,19 +491,22 @@ export async function saveDraftLead(input: SaveDraftLeadInput): Promise<SaveDraf
           typeof currentData.datosFormulario === "object" &&
           !Array.isArray(currentData.datosFormulario)
         ) {
+          const currentDatosObj = currentData.datosFormulario as Record<string, unknown>;
+          existingWitmeId = extractWitmeId(currentDatosObj);
           mergedDatos = {
-            ...(currentData.datosFormulario as Record<string, unknown>),
+            ...currentDatosObj,
             ...mergedDatos,
           };
         }
       }
 
-      if (input.values?.witme_id) {
-        mergedDatos.witme_id = input.values.witme_id;
-        finalOrigen = "witme";
-      }
-      if (input.values?.witmeLeadId) {
-        mergedDatos.witmeLeadId = input.values.witmeLeadId;
+      const resolvedWitmeId =
+        extractWitmeId(input.values) ??
+        extractWitmeId(mergedDatos) ??
+        existingWitmeId;
+      if (resolvedWitmeId) {
+        mergedDatos.witme_id = resolvedWitmeId;
+        mergedDatos.witmeLeadId = resolvedWitmeId;
         finalOrigen = "witme";
       }
 
@@ -493,11 +522,11 @@ export async function saveDraftLead(input: SaveDraftLeadInput): Promise<SaveDraf
         estado: "incompleto" as const,
         aceptaTerminos: false,
         fechaAceptacionTerminos: null,
-        utmSource: utm.utmSource ?? null,
-        utmCampaign: utm.utmCampaign ?? null,
-        utmMedium: utm.utmMedium ?? null,
-        utmTerm: utm.utmTerm ?? null,
-        utmContent: utm.utmContent ?? null,
+        utmSource: utm.utmSource ?? existingUtm?.utmSource ?? null,
+        utmCampaign: utm.utmCampaign ?? existingUtm?.utmCampaign ?? null,
+        utmMedium: utm.utmMedium ?? existingUtm?.utmMedium ?? null,
+        utmTerm: utm.utmTerm ?? existingUtm?.utmTerm ?? null,
+        utmContent: utm.utmContent ?? existingUtm?.utmContent ?? null,
         ip: input.ip ?? null,
         ciudad: geoCandidate.ciudad ?? null,
         pais: geoCandidate.pais ?? null,

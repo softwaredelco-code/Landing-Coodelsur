@@ -119,10 +119,19 @@ export async function POST(request: Request) {
     const cookieWitmeMatch = cookieHeader.match(/(?:^|;\s*)coodelsur_witme_id=([^;]+)/);
     const cookieWitmeId = cookieWitmeMatch ? decodeURIComponent(cookieWitmeMatch[1].trim()) : undefined;
 
+    const rawValues = body.values as Record<string, unknown>;
     const rawWitmeId =
-      (body.values as Record<string, unknown>).witme_id ||
-      (body.values as Record<string, unknown>).witmeLeadId ||
-      (body.values as Record<string, unknown>).witmeId ||
+      rawValues.witme_id ||
+      rawValues.witmeLeadId ||
+      rawValues.witmeId ||
+      rawValues.click_id ||
+      rawValues.cid ||
+      rawValues.clickid ||
+      rawValues.id_externo ||
+      rawValues.external_id ||
+      rawValues.transaction_id ||
+      rawValues.subid ||
+      rawValues.aff_sub ||
       cookieWitmeId;
     const witmeId = typeof rawWitmeId === "string" && rawWitmeId.trim() ? rawWitmeId.trim() : undefined;
 

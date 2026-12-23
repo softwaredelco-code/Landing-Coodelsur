@@ -14,6 +14,27 @@ import { isAnalyticsEnabled, trackEvent, trackPageView } from "./analytics";
 export const WITME_COOKIE_NAME = "coodelsur_witme_id";
 export const WITME_COOKIE_MAX_AGE = 60 * 60 * 24 * 30; // 30 días de persistencia
 
+const WITME_PARAM_ALIASES = [
+  "witme_id",
+  "witmeId",
+  "click_id",
+  "cid",
+  "clickid",
+  "id_externo",
+  "external_id",
+  "transaction_id",
+  "subid",
+  "aff_sub",
+] as const;
+
+function extractWitmeIdFromParams(params: { get(name: string): string | null }): string | null {
+  for (const key of WITME_PARAM_ALIASES) {
+    const val = params.get(key);
+    if (val?.trim()) return val.trim();
+  }
+  return null;
+}
+
 function setCookie(name: string, value: string, maxAge: number) {
   document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=${maxAge}; SameSite=Lax`;
 }
@@ -38,14 +59,10 @@ export function getWitmeId(): string | null {
   // 1. URL search params (máxima prioridad)
   try {
     const params = new URLSearchParams(window.location.search);
-    const fromUrl =
-      params.get("witme_id") ||
-      params.get("witmeId") ||
-      params.get("click_id") ||
-      params.get("id_externo");
-    if (fromUrl?.trim()) {
-      saveWitmeId(fromUrl.trim());
-      return fromUrl.trim();
+    const fromUrl = extractWitmeIdFromParams(params);
+    if (fromUrl) {
+      saveWitmeId(fromUrl);
+      return fromUrl;
     }
   } catch {}
 
@@ -89,13 +106,9 @@ export function TrackingProvider({ children }: { children: React.ReactNode }) {
   const searchParams = useSearchParams();
 
   useEffect(() => {
-    const witmeCandidate =
-      searchParams.get("witme_id") ||
-      searchParams.get("witmeId") ||
-      searchParams.get("click_id") ||
-      searchParams.get("id_externo");
-    if (witmeCandidate?.trim()) {
-      saveWitmeId(witmeCandidate.trim());
+    const witmeCandidate = extractWitmeIdFromParams(searchParams);
+    if (witmeCandidate) {
+      saveWitmeId(witmeCandidate);
     }
 
     const attribution = parseAttributionFromSearchParams(searchParams);
