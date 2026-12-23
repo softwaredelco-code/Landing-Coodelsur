@@ -263,9 +263,11 @@ export async function PATCH(
     });
 
     if (nuevoEstado === "desembolsado" && existing.estado !== "desembolsado") {
-      void triggerWitmePostbackForLead(leadId).catch((err) => {
+      try {
+        await triggerWitmePostbackForLead(leadId);
+      } catch (err) {
         console.error(`[PATCH /api/admin/leads/[id]] Error en postback witme (${leadId}):`, err);
-      });
+      }
     }
 
     const refreshedLead = await loadLeadForAdminDetail(leadId);

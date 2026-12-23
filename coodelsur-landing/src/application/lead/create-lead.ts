@@ -28,6 +28,7 @@ import {
   dedupeIncompleteDrafts,
   findIncompleteLeadIdForContact,
 } from "@/application/lead/save-draft-lead";
+import { extractWitmeId } from "@/application/tracking/witme-postback";
 import type { LeadPayload, UtmParams, GeoLocation } from "@/shared/types/credito";
 
 interface CreateLeadInput extends Omit<LeadPayload, "ip"> {
@@ -167,12 +168,16 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
       if (promoteDraftId) {
         const existingLead = await prisma.lead.findUnique({
           where: { id: promoteDraftId },
-          select: { origen: true, datosFormulario: true },
+          select: {
+            origen: true,
+            datosFormulario: true,
+            utmSource: true,
+            utmCampaign: true,
+            utmMedium: true,
+            utmTerm: true,
+            utmContent: true,
+          },
         });
-
-        const finalOrigen =
-          input.origen ||
-          (existingLead?.origen === "witme" ? "witme" : inferOrigen(utm));
 
         const existingDatos =
           typeof existingLead?.datosFormulario === "object" && existingLead.datosFormulario !== null
@@ -183,6 +188,22 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
           ...existingDatos,
           ...processedData,
         };
+
+        // Preservar witme_id/witmeLeadId del borrador si el envío final no lo trajo
+        // (p. ej. si el usuario perdió la cookie, cambió de navegador o abrió un WebView).
+        const resolvedWitmeId =
+          extractWitmeId(processedData) ?? extractWitmeId(existingDatos);
+        if (resolvedWitmeId) {
+          mergedDatos.witme_id = resolvedWitmeId;
+          mergedDatos.witmeLeadId = resolvedWitmeId;
+        }
+
+        const finalOrigen =
+          input.origen && input.origen !== "directo"
+            ? input.origen
+            : existingLead?.origen === "witme" || resolvedWitmeId
+              ? "witme"
+              : input.origen || inferOrigen(utm);
 
         // Si el borrador ya tenía los archivos completos y el payload final envió
         // una referencia liviana ("attached-in-draft") para evitar timeouts 503,
@@ -213,11 +234,11 @@ export async function createLead(input: CreateLeadInput): Promise<LeadResult> {
               estado: estadoFinal,
               aceptaTerminos,
               fechaAceptacionTerminos: fechaOk,
-              utmSource: utm.utmSource ?? null,
-              utmCampaign: utm.utmCampaign ?? null,
-              utmMedium: utm.utmMedium ?? null,
-              utmTerm: utm.utmTerm ?? null,
-              utmContent: utm.utmContent ?? null,
+              utmSource: utm.utmSource ?? existingLead?.utmSource ?? null,
+              utmCampaign: utm.utmCampaign ?? existingLead?.utmCampaign ?? null,
+              utmMedium: utm.utmMedium ?? existingLead?.utmMedium ?? null,
+              utmTerm: utm.utmTerm ?? existingLead?.utmTerm ?? null,
+              utmContent: utm.utmContent ?? existingLead?.utmContent ?? null,
               ip: input.ip ?? null,
               ciudad: geo.ciudad ?? null,
               pais: geo.pais ?? null,
@@ -380,7 +401,7 @@ export function extractLeadFromFormBody(body: Record<string, unknown>, utm?: Utm
 
   const datosFormulario: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(rest)) {
-    if (!coreFields.has(key)) {
+    if (!coreFields.has(key) && value !== undefined) {
       datosFormulario[key] = value;
     }
   }

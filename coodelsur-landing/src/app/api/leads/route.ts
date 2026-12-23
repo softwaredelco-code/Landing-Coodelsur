@@ -128,7 +128,13 @@ export async function POST(request: Request) {
       body.witmeLeadId ||
       body.witmeId ||
       body.click_id ||
+      body.cid ||
+      body.clickid ||
       body.id_externo ||
+      body.external_id ||
+      body.transaction_id ||
+      body.subid ||
+      body.aff_sub ||
       (formResult.data as Record<string, unknown>).witme_id ||
       (formResult.data as Record<string, unknown>).witmeLeadId ||
       cookieWitmeId;
@@ -138,8 +144,7 @@ export async function POST(request: Request) {
       {
         ...body,
         ...formResult.data,
-        witme_id: witmeId,
-        witmeLeadId: witmeId,
+        ...(witmeId ? { witme_id: witmeId, witmeLeadId: witmeId } : {}),
         utm,
         geoCliente: body.geoCliente,
       },
