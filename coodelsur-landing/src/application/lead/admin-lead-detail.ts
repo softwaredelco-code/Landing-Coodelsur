@@ -8,7 +8,10 @@
  */
 import { buildAdminAttachments } from "@/domain/lead/attachments";
 import type { AdminAttachment } from "@/domain/lead/attachments";
-import { buildAdminLeadSections, buildAdminWitmeExtraSection, type AdminLeadSection } from "@/application/lead/admin-lead-sections";
+//ANTES 23/12: import { buildAdminLeadSections, buildAdminWitmeExtraSection, type AdminLeadSection } from "@/application/lead/admin-lead-sections";
+//AHORA
+import { buildAdminLeadSections, type AdminLeadSection } from "@/application/lead/admin-lead-sections";
+
 import {
   extractCapitalSolicitado,
   extractPasoActualFormulario,
@@ -210,7 +213,10 @@ export function mapLeadToAdminDetail(
       : null;
 
   const secciones = buildAdminLeadSections(datos);
-  const witmeExtra = buildAdminWitmeExtraSection(datos);
+  // AHORA: Oculta la sección "Datos adicionales (Witme)" en la vista sin alterar BD ni webhook
+  const witmeExtra: AdminLeadSection | null = null;
+  //ANTES 23/12: const witmeExtra = buildAdminWitmeExtraSection(datos);
+
   if (witmeExtra) secciones.push(witmeExtra);
 
   return {
